@@ -36,6 +36,23 @@ CREATE TABLE IF NOT EXISTS refs (
     PRIMARY KEY (backup_id, digest)
 );
 CREATE INDEX IF NOT EXISTS refs_digest_idx ON refs(digest);
+
+-- Billing: the last effective byte usage of each project per UTC whole second.
+-- A row at ``effective_second`` applies from that second until the next row.
+CREATE TABLE IF NOT EXISTS billing_usage (
+    project_id       TEXT NOT NULL REFERENCES projects(id),
+    effective_second INTEGER NOT NULL,
+    used_bytes       INTEGER NOT NULL CHECK (used_bytes >= 0),
+    PRIMARY KEY (project_id, effective_second)
+);
+CREATE INDEX IF NOT EXISTS billing_usage_project_second_idx
+    ON billing_usage(project_id, effective_second);
+
+-- Single-row table holding the UTC whole second at which billing starts.
+CREATE TABLE IF NOT EXISTS billing_meta (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    billing_start    INTEGER NOT NULL
+);
 """
 
 

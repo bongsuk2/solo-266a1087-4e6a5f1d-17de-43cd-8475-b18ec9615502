@@ -1,4 +1,4 @@
-"""Business logic for project quotas and deduplicated backup accounting."""
+"""Business logic for project quotas, deduplicated backup accounting and billing."""
 
 from __future__ import annotations
 
@@ -10,6 +10,15 @@ from typing import Any
 import sqlite3
 
 from .accounting import apportion
+from .billing import (
+    BillingQueryError,
+    UsagePoint,
+    build_segments,
+    parse_whole_second,
+    second_to_iso,
+    total_byte_seconds,
+    utc_now_second,
+)
 from .db import Database
 from .schemas import BackupCreate, BackupOut, BlockSpec
 
@@ -25,6 +34,14 @@ class ServiceError(Exception):
 
     def payload(self) -> dict[str, Any]:
         return {"code": self.code, "message": self.message, **self.extra}
+
+
+class BillingError(ServiceError):
+    status_code = 422
+
+    def __init__(self, code: str, message: str, **extra: Any) -> None:
+        super().__init__(message, **extra)
+        self.code = code
 
 
 class ProjectExists(ServiceError):
@@ -124,6 +141,72 @@ def _blocks_of(canonical: str) -> list[BlockSpec]:
     return [BlockSpec(**block) for block in parsed["blocks"]]
 
 
+def _all_usage(conn: sqlite3.Connection) -> dict[str, int]:
+    """Current per-project byte usage computed from live references."""
+    shares = apportion(_refs(conn), _lengths(conn))
+    return {
+        project_id: sum(share.share_bytes for share in project_shares)
+        for project_id, project_shares in shares.items()
+    }
+
+
+def _project_ids(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT id FROM projects").fetchall()
+    return {row["id"] for row in rows}
+
+
+def _upsert_usage(
+    conn: sqlite3.Connection, effective_second: int, usage: dict[str, int]
+) -> None:
+    """Record the last effective usage of each project for a whole second.
+
+    UPSERT implements "within the same second, the last effective usage wins".
+    """
+    conn.executemany(
+        "INSERT INTO billing_usage (project_id, effective_second, used_bytes) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT (project_id, effective_second) "
+        "DO UPDATE SET used_bytes = excluded.used_bytes",
+        [(project_id, effective_second, used_bytes) for project_id, used_bytes in usage.items()],
+    )
+
+
+def ensure_billing_enabled(db: Database) -> int:
+    """Seed billing once, from the usage already present in the volume.
+
+    On first enablement every existing project (including projects with zero
+    usage) gets a baseline row at the current UTC whole second, which is then
+    persisted as the billing start.  Idempotent: later calls return the stored
+    start without rewriting anything.
+    """
+    with db.transaction(write=True) as conn:
+        row = conn.execute("SELECT billing_start FROM billing_meta WHERE id = 1").fetchone()
+        if row is not None:
+            return int(row["billing_start"])
+        effective_second = max(utc_now_second(), 0)
+        usage = {project_id: 0 for project_id in _project_ids(conn)}
+        usage.update(_all_usage(conn))
+        _upsert_usage(conn, effective_second, usage)
+        conn.execute(
+            "INSERT INTO billing_meta (id, billing_start) VALUES (1, ?)",
+            (effective_second,),
+        )
+        return effective_second
+
+
+def get_billing_status(db: Database) -> dict[str, Any]:
+    with db.transaction() as conn:
+        row = conn.execute("SELECT billing_start FROM billing_meta WHERE id = 1").fetchone()
+    if row is None:
+        return {"enabled": False, "billing_start": None, "billing_start_second": None}
+    start = int(row["billing_start"])
+    return {
+        "enabled": True,
+        "billing_start": second_to_iso(start),
+        "billing_start_second": start,
+    }
+
+
 def _validate_manifest_blocks(blocks: list[BlockSpec]) -> None:
     seen: dict[str, int] = {}
     for block in blocks:
@@ -176,6 +259,7 @@ def register_backup(db: Database, backup: BackupCreate) -> tuple[BackupOut, bool
                     f"backup id {backup.backup_id!r} is already registered with a different manifest",
                     existing_project_id=existing["project_id"],
                 )
+            # Idempotent replay: nothing changes, so no billing row is written.
             replay = BackupOut(
                 backup_id=backup.backup_id,
                 project_id=existing["project_id"],
@@ -184,6 +268,13 @@ def register_backup(db: Database, backup: BackupCreate) -> tuple[BackupOut, bool
                 idempotent_replay=True,
             )
             return replay, True
+
+        # Snapshot before the mutation so only genuinely affected projects get
+        # billing rows.  The billing write happens in this same transaction:
+        # a quota rejection (or any other failure) rolls both back together.
+        before_usage = _all_usage(conn)
+        affected = set(before_usage)
+        affected.add(backup.project_id)
 
         lengths = _lengths(conn)
         # Cross-check every manifest digest against the global block registry.
@@ -232,6 +323,15 @@ def register_backup(db: Database, backup: BackupCreate) -> tuple[BackupOut, bool
             [(backup.backup_id, block.digest) for block in backup.blocks],
         )
 
+        after_usage = _all_usage(conn)
+        changes = {
+            pid: after_usage.get(pid, 0)
+            for pid in affected
+            if after_usage.get(pid, 0) != before_usage.get(pid, 0)
+        }
+        if changes:
+            _upsert_usage(conn, utc_now_second(), changes)
+
     return (
         BackupOut(
             backup_id=backup.backup_id,
@@ -269,11 +369,22 @@ def delete_backup(db: Database, backup_id: str) -> dict[str, Any]:
             raise BackupNotFound(f"backup {backup_id!r} is not registered")
 
         project_id = row["project_id"]
+        # Every project currently billed may have its share recomputed after
+        # the references disappear.
+        before_usage = _all_usage(conn)
         before = _usage_snapshot(conn, project_id)
         conn.execute("DELETE FROM refs WHERE backup_id = ?", (backup_id,))
         conn.execute("DELETE FROM backups WHERE backup_id = ?", (backup_id,))
         # Deliberately no quota re-check: remaining projects may exceed quota.
         after = _usage_snapshot(conn, project_id)
+        after_usage = _all_usage(conn)
+        changes = {
+            pid: after_usage.get(pid, 0)
+            for pid in set(before_usage) | set(after_usage)
+            if after_usage.get(pid, 0) != before_usage.get(pid, 0)
+        }
+        if changes:
+            _upsert_usage(conn, utc_now_second(), changes)
 
     return {
         "backup_id": backup_id,
@@ -287,3 +398,57 @@ def delete_backup(db: Database, backup_id: str) -> dict[str, Any]:
 def get_usage(db: Database, project_id: str) -> dict[str, Any]:
     with db.transaction() as conn:
         return _usage_snapshot(conn, project_id)
+
+
+def get_bill(db: Database, project_id: str, start_text: str, end_text: str) -> dict[str, Any]:
+    try:
+        start_second = parse_whole_second(start_text, "start")
+        end_second = parse_whole_second(end_text, "end")
+    except BillingQueryError as exc:
+        raise BillingError(exc.code, exc.message, **exc.extra) from exc
+
+    with db.transaction() as conn:
+        project = conn.execute(
+            "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if project is None:
+            raise ProjectNotFound(f"project {project_id!r} is not registered")
+        meta = conn.execute(
+            "SELECT billing_start FROM billing_meta WHERE id = 1"
+        ).fetchone()
+        if meta is None:
+            # Billing has never been enabled; nothing is queryable yet.
+            raise BillingError(
+                "BILLING_NOT_ENABLED",
+                "billing has not been enabled yet",
+            )
+        billing_start = int(meta["billing_start"])
+        rows = conn.execute(
+            "SELECT effective_second, used_bytes FROM billing_usage "
+            "WHERE project_id = ? AND effective_second <= ? "
+            "ORDER BY effective_second",
+            (project_id, end_second),
+        ).fetchall()
+
+    points = [UsagePoint(int(row["effective_second"]), int(row["used_bytes"])) for row in rows]
+    try:
+        segments = build_segments(points, start_second, end_second, billing_start)
+    except BillingQueryError as exc:
+        raise BillingError(exc.code, exc.message, **exc.extra) from exc
+
+    return {
+        "project_id": project_id,
+        "start": second_to_iso(start_second),
+        "end": second_to_iso(end_second),
+        "billing_start": second_to_iso(billing_start),
+        "segments": [
+            {
+                "start": second_to_iso(segment.start_second),
+                "end": second_to_iso(segment.end_second),
+                "used_bytes": segment.used_bytes,
+                "byte_seconds": segment.byte_seconds,
+            }
+            for segment in segments
+        ],
+        "total_byte_seconds": total_byte_seconds(segments),
+    }

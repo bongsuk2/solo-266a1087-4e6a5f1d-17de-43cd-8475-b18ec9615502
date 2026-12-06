@@ -62,3 +62,25 @@ class DeleteOut(BaseModel):
     deleted: bool
     released_bytes: int = 0
     usage: UsageOut
+
+
+class BillSegmentOut(BaseModel):
+    start: str
+    end: str
+    used_bytes: int
+    byte_seconds: int
+
+
+class BillOut(BaseModel):
+    project_id: str
+    start: str
+    end: str
+    billing_start: str
+    segments: list[BillSegmentOut]
+    total_byte_seconds: int
+
+
+class BillingStatusOut(BaseModel):
+    enabled: bool
+    billing_start: str | None = None
+    billing_start_second: int | None = None
